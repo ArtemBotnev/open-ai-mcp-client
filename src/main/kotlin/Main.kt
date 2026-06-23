@@ -1,88 +1,153 @@
 package org.example
 
 import io.modelcontextprotocol.kotlin.sdk.client.Client
-import io.modelcontextprotocol.kotlin.sdk.client.StdioClientTransport
-import io.modelcontextprotocol.kotlin.sdk.client.StdioClientTransport.StderrSeverity
+import io.modelcontextprotocol.kotlin.sdk.client.mcpSseTransport
+import io.modelcontextprotocol.kotlin.sdk.client.mcpStreamableHttpTransport
+import io.modelcontextprotocol.kotlin.sdk.shared.Transport
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import io.ktor.client.plugins.sse.SSE
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import kotlinx.io.asSink
-import kotlinx.io.asSource
-import kotlinx.io.buffered
-import java.nio.file.Files
 import java.nio.file.Path
-import java.util.concurrent.TimeUnit
+import java.util.Properties
 import kotlin.time.Duration.Companion.seconds
 
 fun main() = runBlocking {
     val projectDir = Path.of(System.getProperty("user.dir")).toAbsolutePath()
-    val serverJar = (System.getenv("MCP_SERVER_JAR")?.takeIf { it.isNotBlank() }?.let(Path::of)
-        ?: projectDir.resolve("mcp_weather_station_server.jar"))
-        .toAbsolutePath()
-        .normalize()
-    require(Files.exists(serverJar)) {
-        "MCP jar not found: $serverJar"
+    val properties = loadLocalProperties(projectDir.resolve("local.properties"))
+    val remoteBaseUrl = resolveRemoteBaseUrl(properties)
+    val endpointCandidates = buildEndpointCandidates(remoteBaseUrl)
+    var connectedClient: Client? = null
+    val httpClient = HttpClient(CIO) {
+        install(SSE)
     }
 
-    val javaBin = System.getenv("JAVA_BIN")?.takeIf { it.isNotBlank() } ?: "java"
-    val serverArgs = System.getenv("MCP_SERVER_ARGS")
-        ?.trim()
-        ?.split(Regex("\\s+"))
-        ?.filter { it.isNotBlank() }
-        ?: emptyList()
-    val serverCommand = listOf(javaBin, "-jar", serverJar.toString()) + serverArgs
-
-    val serverProcess = ProcessBuilder(serverCommand)
-        .start()
-
-    // 1. Создаем транспорт поверх stdio уже запущенного MCP-сервера
-    val transport = StdioClientTransport(
-        input = serverProcess.inputStream.asSource().buffered(),
-        output = serverProcess.outputStream.asSink().buffered(),
-        error = serverProcess.errorStream.asSource().buffered(),
-        classifyStderr = { line ->
-            when {
-                "Traceback" in line -> StderrSeverity.FATAL
-                "Error" in line -> StderrSeverity.FATAL
-                "Exception" in line -> StderrSeverity.FATAL
-                else -> StderrSeverity.INFO
-            }
-        },
-    )
-
-    // 2. Создаем клиент по API SDK 0.11.x
-    val client = Client(
-        clientInfo = Implementation(
-            name = "my-mcp-kotlin-client",
-            version = "1.0.0",
-        ),
-    )
-
     try {
-        println("⏳ Запуск MCP сервера: ${serverCommand.joinToString(" ")}")
-        withTimeout(10.seconds) {
-            client.connect(transport)
-        }
-        println("✅ Успешно подключено к MCP серверу!")
+        println("⏳ Подключение к удаленному MCP серверу: $remoteBaseUrl")
+        val connection = connectRemoteClient(httpClient, endpointCandidates)
+        val client = connection.client
+        connectedClient = client
 
-        // 3. Запрашиваем доступные инструменты
+        println("✅ Успешно подключено к MCP серверу!")
+        println("🔗 Транспорт: ${connection.transportLabel}")
+
+        // 1. Запрашиваем доступные инструменты
         val toolsResponse = client.listTools()
         println("\n🤖 Доступные инструменты от сервера:")
         toolsResponse.tools.forEach { tool ->
             println("- ${tool.name}: ${tool.description}")
         }
-
     } catch (e: Exception) {
         println("❌ Ошибка при выполнении: ${e.message}")
         e.printStackTrace()
     } finally {
-        // 4. Закрываем клиента и дочерний процесс сервера
-        client.close()
-        serverProcess.destroy()
-        if (!serverProcess.waitFor(3, TimeUnit.SECONDS) && serverProcess.isAlive) {
-            serverProcess.destroyForcibly()
-            serverProcess.waitFor()
-        }
-        println("\n🔌 Процесс завершен, соединение закрыто.")
+        runCatching { connectedClient?.close() }
+        httpClient.close()
+        println("\n🔌 Соединение закрыто.")
     }
 }
+
+private data class ConnectedClient(
+    val client: Client,
+    val transportLabel: String,
+)
+
+private fun loadLocalProperties(path: Path): Properties {
+    val properties = Properties()
+    path.toFile().inputStream().use(properties::load)
+    return properties
+}
+
+private fun resolveRemoteBaseUrl(properties: Properties): String =
+    System.getenv("MCP_SERVER_BASE_URL")
+        ?.takeIf { it.isNotBlank() }
+        ?: properties.getProperty("weather.mcp.server.baseUrl")
+            ?.takeIf { it.isNotBlank() }
+        ?: error(
+            "Не найден URL удаленного MCP сервера. " +
+                "Укажите MCP_SERVER_BASE_URL или weather.mcp.server.baseUrl в local.properties.",
+        )
+
+private fun buildEndpointCandidates(baseUrl: String): List<String> {
+    val normalizedBaseUrl = baseUrl.trim().removeSuffix("/")
+    val path = java.net.URI(normalizedBaseUrl).path.orEmpty()
+
+    return buildList {
+        when {
+            path.isBlank() || path == "/" -> {
+                add("$normalizedBaseUrl/mcp")
+                add(normalizedBaseUrl)
+            }
+
+            path.endsWith("/mcp") -> add(normalizedBaseUrl)
+
+            else -> {
+                add(normalizedBaseUrl)
+                add("$normalizedBaseUrl/mcp")
+            }
+        }
+    }.distinct()
+}
+
+private suspend fun connectRemoteClient(
+    httpClient: HttpClient,
+    endpointCandidates: List<String>,
+): ConnectedClient {
+    val failures = mutableListOf<String>()
+
+    endpointCandidates.forEach { endpoint ->
+        attemptConnection(
+            transportLabel = "Streamable HTTP ($endpoint)",
+            failures = failures,
+        ) {
+            httpClient.mcpStreamableHttpTransport(endpoint)
+        }?.let { return it }
+
+        attemptConnection(
+            transportLabel = "SSE ($endpoint)",
+            failures = failures,
+        ) {
+            httpClient.mcpSseTransport(endpoint)
+        }?.let { return it }
+    }
+
+    error(
+        buildString {
+            appendLine("Не удалось подключиться к удаленному MCP серверу.")
+            appendLine("Проверенные варианты:")
+            failures.forEach { appendLine("- $it") }
+        }.trim(),
+    )
+}
+
+private suspend fun attemptConnection(
+    transportLabel: String,
+    failures: MutableList<String>,
+    transportFactory: () -> Transport,
+): ConnectedClient? {
+    val client = createClient()
+
+    return try {
+        withTimeout(10.seconds) {
+            client.connect(transportFactory())
+        }
+        ConnectedClient(
+            client = client,
+            transportLabel = transportLabel,
+        )
+    } catch (e: Exception) {
+        runCatching { client.close() }
+        failures += "$transportLabel -> ${e.message ?: e::class.simpleName.orEmpty()}"
+        null
+    }
+}
+
+private fun createClient(): Client =
+    Client(
+        clientInfo = Implementation(
+            name = "my-mcp-kotlin-client",
+            version = "1.0.0",
+        ),
+    )

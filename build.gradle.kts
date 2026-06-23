@@ -1,4 +1,5 @@
 plugins {
+    application
     kotlin("jvm") version "2.3.21"
 }
 
@@ -11,6 +12,7 @@ repositories {
 
 dependencies {
     implementation("io.modelcontextprotocol:kotlin-sdk-jvm:0.11.0")
+    implementation("io.ktor:ktor-client-cio-jvm:3.3.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
     runtimeOnly("org.slf4j:slf4j-simple:2.0.17")
     testImplementation(kotlin("test"))
@@ -22,4 +24,8 @@ kotlin {
 
 tasks.test {
     useJUnitPlatform()
+}
+
+application {
+    mainClass = "org.example.MainKt"
 }
