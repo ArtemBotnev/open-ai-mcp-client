@@ -9,24 +9,30 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.io.asSink
 import kotlinx.io.asSource
 import kotlinx.io.buffered
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 import kotlin.time.Duration.Companion.seconds
 
 fun main() = runBlocking {
-    val defaultWeatherServer = "/home/artem/.local/share/pipx/venvs/mcp-weather-server/bin/mcp_weather_server"
-    val serverBin = System.getenv("MCP_SERVER_BIN") ?: defaultWeatherServer
+    val projectDir = Path.of(System.getProperty("user.dir")).toAbsolutePath()
+    val serverJar = (System.getenv("MCP_SERVER_JAR")?.takeIf { it.isNotBlank() }?.let(Path::of)
+        ?: projectDir.resolve("mcp_weather_station_server.jar"))
+        .toAbsolutePath()
+        .normalize()
+    require(Files.exists(serverJar)) {
+        "MCP jar not found: $serverJar"
+    }
+
+    val javaBin = System.getenv("JAVA_BIN")?.takeIf { it.isNotBlank() } ?: "java"
     val serverArgs = System.getenv("MCP_SERVER_ARGS")
         ?.trim()
         ?.split(Regex("\\s+"))
         ?.filter { it.isNotBlank() }
         ?: emptyList()
-    val serverCommand = listOf(serverBin) + serverArgs
+    val serverCommand = listOf(javaBin, "-jar", serverJar.toString()) + serverArgs
 
     val serverProcess = ProcessBuilder(serverCommand)
-        .apply {
-            environment()["PYTHONUNBUFFERED"] = "1"
-            environment()["PYTHONIOENCODING"] = "utf-8"
-        }
         .start()
 
     // 1. Создаем транспорт поверх stdio уже запущенного MCP-сервера

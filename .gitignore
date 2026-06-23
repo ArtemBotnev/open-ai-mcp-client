@@ -48,3 +48,6 @@ bin/
 
 ### Mac OS ###
 .DS_Store
+
+mcp_weather_station_server.jar
+local.properties
