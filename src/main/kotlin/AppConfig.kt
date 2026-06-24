@@ -16,7 +16,7 @@ data class AppConfig(
 )
 
 fun loadAppConfig(projectDir: Path): AppConfig {
-    val properties = loadLocalProperties(projectDir.resolve("local.properties"))
+    val properties = loadLocalProperties(resolveLocalPropertiesPath(projectDir))
 
     return AppConfig(
         remoteBaseUrl = resolveRemoteBaseUrl(properties),
@@ -26,16 +26,35 @@ fun loadAppConfig(projectDir: Path): AppConfig {
     )
 }
 
-private fun loadLocalProperties(path: Path): Properties {
+private fun loadLocalProperties(path: Path?): Properties {
     val properties = Properties()
 
-    if (!Files.exists(path)) {
+    if (path == null || !Files.exists(path)) {
         return properties
     }
 
     path.toFile().inputStream().use(properties::load)
     return properties
 }
+
+private fun resolveLocalPropertiesPath(projectDir: Path): Path? =
+    sequenceOf(
+        System.getProperty("app.config")
+            ?.takeIf { it.isNotBlank() }
+            ?.let(Path::of),
+        jarDirectory()?.resolve("local.properties"),
+        projectDir.resolve("local.properties"),
+    )
+        .filterNotNull()
+        .distinct()
+        .firstOrNull(Files::exists)
+
+private fun jarDirectory(): Path? =
+    runCatching {
+        Path.of(AppConfig::class.java.protectionDomain.codeSource.location.toURI())
+            .toAbsolutePath()
+            .parent
+    }.getOrNull()
 
 private fun resolveRemoteBaseUrl(properties: Properties): String =
     System.getenv("MCP_SERVER_BASE_URL")
