@@ -4,9 +4,7 @@ import io.modelcontextprotocol.kotlin.sdk.client.Client
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequest
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequestParams
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
-import io.modelcontextprotocol.kotlin.sdk.types.ListToolsRequest
 import io.modelcontextprotocol.kotlin.sdk.types.McpJson
-import io.modelcontextprotocol.kotlin.sdk.types.PaginatedRequestParams
 import io.modelcontextprotocol.kotlin.sdk.types.Tool
 import io.modelcontextprotocol.kotlin.sdk.types.error as toolError
 import kotlinx.serialization.encodeToString
@@ -57,16 +55,7 @@ class ConsoleChatAgent(
     }
 
     private suspend fun loadAllTools(): List<Tool> {
-        val tools = mutableListOf<Tool>()
-        var cursor: String? = null
-
-        do {
-            val response = mcpClient.listTools(ListToolsRequest(PaginatedRequestParams(cursor = cursor)))
-            tools += response.tools
-            cursor = response.nextCursor
-        } while (cursor != null)
-
-        return tools
+        return mcpClient.loadAllTools()
     }
 
     private fun printToolCatalog(tools: List<Tool>) {

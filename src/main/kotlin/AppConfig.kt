@@ -13,6 +13,7 @@ data class AppConfig(
     val openAiApiKey: String,
     val openAiBaseUrl: String,
     val openAiModel: String,
+    val weatherDeviceId: Int?,
 )
 
 fun loadAppConfig(projectDir: Path): AppConfig {
@@ -23,6 +24,7 @@ fun loadAppConfig(projectDir: Path): AppConfig {
         openAiApiKey = resolveOpenAiApiKey(properties),
         openAiBaseUrl = resolveOpenAiBaseUrl(properties),
         openAiModel = resolveOpenAiModel(properties),
+        weatherDeviceId = resolveWeatherDeviceId(properties),
     )
 }
 
@@ -67,8 +69,22 @@ private fun resolveOpenAiModel(properties: Properties): String =
         ?: properties.findFirstNonBlank("openai.model")
         ?: DEFAULT_OPENAI_MODEL
 
+private fun resolveWeatherDeviceId(properties: Properties): Int? =
+    resolveOptionalInt(
+        rawValue = System.getenv("WEATHER_DEVICE_ID")
+            ?.takeIf { it.isNotBlank() }
+            ?: properties.findFirstNonBlank("weather.deviceId"),
+        keyName = "WEATHER_DEVICE_ID/weather.deviceId",
+    )
+
 private fun Properties.findFirstNonBlank(vararg keys: String): String? =
     keys.asSequence()
         .mapNotNull(::getProperty)
         .map(String::trim)
         .firstOrNull(String::isNotBlank)
+
+private fun resolveOptionalInt(rawValue: String?, keyName: String): Int? {
+    val normalized = rawValue?.trim()?.takeIf(String::isNotBlank) ?: return null
+    return normalized.toIntOrNull()
+        ?: error("Значение $keyName должно быть целым числом.")
+}

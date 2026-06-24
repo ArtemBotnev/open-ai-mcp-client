@@ -51,3 +51,4 @@ bin/
 
 mcp_weather_station_server.jar
 local.properties
+data/weather-history.json

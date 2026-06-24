@@ -69,6 +69,12 @@ class OpenAiChatClient(
         return parseCompletionResponse(responseText)
     }
 
+    suspend fun completeText(messages: List<JsonObject>): String =
+        complete(
+            messages = messages,
+            tools = emptyList(),
+        ).text
+
     private fun buildRequestPayload(
         messages: List<JsonObject>,
         tools: List<Tool>,
