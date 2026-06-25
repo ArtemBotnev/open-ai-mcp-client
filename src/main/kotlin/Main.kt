@@ -10,42 +10,47 @@ fun main() {
     configureLogging()
 
     runBlocking {
-    val projectDir = Path.of(System.getProperty("user.dir")).toAbsolutePath()
-    val config = loadAppConfig(projectDir)
-    val endpointCandidates = buildEndpointCandidates(config.remoteBaseUrl)
-    var connectedClient: io.modelcontextprotocol.kotlin.sdk.client.Client? = null
-    val httpClient = HttpClient(CIO) {
-        install(SSE)
-    }
+        val projectDir = Path.of(System.getProperty("user.dir")).toAbsolutePath()
+        val config = loadAppConfig(projectDir)
+        val endpointCandidates = buildEndpointCandidates(config.remoteBaseUrl)
+        var connectedClient: io.modelcontextprotocol.kotlin.sdk.client.Client? = null
+        val httpClient = HttpClient(CIO) {
+            install(SSE)
+        }
 
-    try {
-        println("⏳ Подключение к удаленному MCP серверу...")
-        val connection = connectRemoteClient(httpClient, endpointCandidates)
-        connectedClient = connection.client
+        try {
+            println("⏳ Подключение к удаленному MCP серверу...")
+            val connection = connectRemoteClient(httpClient, endpointCandidates)
+            connectedClient = connection.client
 
-        println("✅ Успешно подключено к MCP серверу!")
-        println("🔗 Транспорт: ${connection.transportLabel}")
-        println("🧠 OpenAI model: ${config.openAiModel}")
+            println("✅ Успешно подключено к MCP серверу!")
+            println("🔗 Транспорт: ${connection.transportLabel}")
+            println("🧠 OpenAI model: ${config.openAiModel}")
+            println("🧭 Pipeline mode: ${if (config.pipelineEnabled) "sequential" else "legacy"}")
+            println("🕒 Default time zone: ${config.defaultTimeZone.id}")
 
-        val openAiClient = OpenAiChatClient(
-            httpClient = httpClient,
-            apiKey = config.openAiApiKey,
-            baseUrl = config.openAiBaseUrl,
-            model = config.openAiModel,
-        )
+            val openAiClient = OpenAiChatClient(
+                httpClient = httpClient,
+                apiKey = config.openAiApiKey,
+                baseUrl = config.openAiBaseUrl,
+                model = config.openAiModel,
+            )
 
-        ConsoleChatAgent(
-            mcpClient = connection.client,
-            openAiClient = openAiClient,
-            serverInstructions = connection.client.serverInstructions,
-        ).run()
-    } catch (e: Exception) {
-        println("❌ Ошибка при выполнении: ${userSafeErrorMessage(e)}")
-    } finally {
-        runCatching { connectedClient?.close() }
-        httpClient.close()
-        println("\n🔌 Соединение закрыто.")
-    }
+            ConsoleChatAgent(
+                mcpClient = connection.client,
+                openAiClient = openAiClient,
+                serverInstructions = connection.client.serverInstructions,
+                pipelineEnabled = config.pipelineEnabled,
+                maxToolIterations = config.pipelineMaxIterations,
+                defaultTimeZone = config.defaultTimeZone,
+            ).run()
+        } catch (e: Exception) {
+            println("❌ Ошибка при выполнении: ${userSafeErrorMessage(e)}")
+        } finally {
+            runCatching { connectedClient?.close() }
+            httpClient.close()
+            println("\n🔌 Соединение закрыто.")
+        }
     }
 }
 

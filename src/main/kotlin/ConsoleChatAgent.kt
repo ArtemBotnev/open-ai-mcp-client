@@ -8,17 +8,23 @@ import io.modelcontextprotocol.kotlin.sdk.types.ListToolsRequest
 import io.modelcontextprotocol.kotlin.sdk.types.McpJson
 import io.modelcontextprotocol.kotlin.sdk.types.PaginatedRequestParams
 import io.modelcontextprotocol.kotlin.sdk.types.Tool
-import io.modelcontextprotocol.kotlin.sdk.types.error as toolError
+import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 
 class ConsoleChatAgent(
     private val mcpClient: Client,
     private val openAiClient: OpenAiChatClient,
     private val serverInstructions: String?,
+    private val pipelineEnabled: Boolean,
+    private val maxToolIterations: Int,
+    private val defaultTimeZone: java.time.ZoneId,
 ) {
     private val conversation = mutableListOf<JsonObject>()
     private val json = Json {
@@ -88,6 +94,17 @@ class ConsoleChatAgent(
             appendLine("Если для ответа нужны данные с сервера, используй доступные инструменты.")
             appendLine("Не выдумывай результаты инструментов. Опирайся на их фактический вывод.")
             appendLine("Если инструмент вернул ошибку, честно сообщи об этом пользователю и предложи уточнить запрос.")
+            appendLine("Если аргумент инструмента ожидает дату или время, ты сам обязан преобразовать естественное выражение пользователя в ISO 8601 с offset до вызова инструмента.")
+            appendLine("Не передавай в tool arguments фразы вроде 'сегодня', 'завтра', 'в 16:30', 'московское время'. Передавай уже нормализованное значение.")
+            appendLine("Для одиночного момента времени используй формат вроде 2026-06-25T15:30:00+03:00.")
+            appendLine("Для интервала времени, если это подходит схеме инструмента, нормализуй обе границы интервала.")
+            if (pipelineEnabled) {
+                appendLine("Если запрос включает несколько действий, выполняй их как пошаговый пайплайн.")
+                appendLine("Для зависимых шагов выбирай только следующий обязательный инструмент.")
+                appendLine("Не вызывай следующий инструмент, пока не получил фактический результат предыдущего шага.")
+                appendLine("Используй вывод предыдущих инструментов как вход для следующих.")
+                appendLine("Если для следующего шага не хватает данных, задай уточняющий вопрос.")
+            }
 
             if (!serverInstructions.isNullOrBlank()) {
                 appendLine()
@@ -111,14 +128,21 @@ class ConsoleChatAgent(
         }.trim()
 
     private suspend fun resolveAssistantReply(tools: List<Tool>): String {
-        repeat(MAX_TOOL_ITERATIONS) {
-            val turn = openAiClient.complete(conversation, tools)
-            conversation += turn.assistantMessage
+        repeat(maxToolIterations) {
+            val turn = openAiClient.complete(buildModelMessages(), tools)
 
             if (turn.toolCalls.isEmpty()) {
+                conversation += turn.assistantMessage
                 return turn.text.ifBlank { "Не удалось сформировать текстовый ответ." }
             }
 
+            if (pipelineEnabled && turn.toolCalls.size > 1) {
+                println("\n⚠️ Модель попыталась вызвать несколько инструментов сразу. Запрашиваю только следующий шаг пайплайна.")
+                conversation += systemMessage(singleToolPerTurnInstruction())
+                return@repeat
+            }
+
+            conversation += turn.assistantMessage
             turn.toolCalls.forEach { toolCall ->
                 println("\n🔧 Вызов инструмента: ${toolCall.name}")
                 val toolResult = executeToolCall(toolCall)
@@ -126,7 +150,7 @@ class ConsoleChatAgent(
             }
         }
 
-        error("Модель не завершила ответ после $MAX_TOOL_ITERATIONS итераций вызова инструментов.")
+        error("Модель не завершила ответ после $maxToolIterations итераций вызова инструментов.")
     }
 
     private suspend fun executeToolCall(toolCall: OpenAiToolCall): String =
@@ -141,10 +165,13 @@ class ConsoleChatAgent(
                 ),
             )
             McpJson.encodeToString(CallToolResult.serializer(), result)
-        }.getOrElse { error ->
+        }.getOrElse { _ ->
             McpJson.encodeToString(
                 CallToolResult.serializer(),
-                CallToolResult.toolError("Ошибка вызова '${toolCall.name}'. Подробности скрыты."),
+                CallToolResult(
+                    content = listOf(TextContent("Ошибка вызова '${toolCall.name}'. Подробности скрыты.")),
+                    isError = true,
+                ),
             )
         }
 
@@ -171,13 +198,35 @@ class ConsoleChatAgent(
             put("content", JsonPrimitive(content))
         }
 
-    private fun message(role: String, content: kotlinx.serialization.json.JsonElement): JsonObject =
+    private fun message(role: String, content: JsonElement): JsonObject =
         buildJsonObject {
             put("role", JsonPrimitive(role))
             put("content", content)
         }
 
-    companion object {
-        private const val MAX_TOOL_ITERATIONS = 8
+    private fun singleToolPerTurnInstruction(): String =
+        buildString {
+            appendLine("Системное ограничение агента: не более одного tool call за одну итерацию.")
+            appendLine("Выбери только следующий обязательный шаг пайплайна.")
+            appendLine("После результата этого шага либо вызови следующий инструмент, либо дай финальный ответ.")
+        }.trim()
+
+    private fun buildModelMessages(): List<JsonObject> =
+        conversation + runtimeDateContextMessage()
+
+    private fun runtimeDateContextMessage(): JsonObject {
+        val now = ZonedDateTime.now(defaultTimeZone)
+        val currentDate = now.toLocalDate().toString()
+        val currentDateTime = now.format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssXXX"))
+
+        return systemMessage(
+            buildString {
+                appendLine("Текущее время для нормализации относительных дат:")
+                appendLine("- timezone: ${defaultTimeZone.id}")
+                appendLine("- current_date: $currentDate")
+                appendLine("- current_datetime: $currentDateTime")
+                appendLine("Если пользователь говорит 'сегодня', 'завтра', 'вчера', 'в 16:30', 'с 16:30 по 17:00', 'московское время' и подобные выражения, сначала сам преобразуй их в точные даты/время относительно этого контекста, затем формируй tool arguments.")
+            },
+        )
     }
 }

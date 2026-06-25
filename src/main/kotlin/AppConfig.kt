@@ -2,6 +2,7 @@ package org.example
 
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.ZoneId
 import java.util.Properties
 
 //private const val DEFAULT_OPENAI_MODEL = "gpt-5.5"
@@ -13,6 +14,9 @@ data class AppConfig(
     val openAiApiKey: String,
     val openAiBaseUrl: String,
     val openAiModel: String,
+    val pipelineEnabled: Boolean,
+    val pipelineMaxIterations: Int,
+    val defaultTimeZone: ZoneId,
 )
 
 fun loadAppConfig(projectDir: Path): AppConfig {
@@ -23,6 +27,9 @@ fun loadAppConfig(projectDir: Path): AppConfig {
         openAiApiKey = resolveOpenAiApiKey(properties),
         openAiBaseUrl = resolveOpenAiBaseUrl(properties),
         openAiModel = resolveOpenAiModel(properties),
+        pipelineEnabled = resolvePipelineEnabled(properties),
+        pipelineMaxIterations = resolvePipelineMaxIterations(properties),
+        defaultTimeZone = resolveDefaultTimeZone(properties),
     )
 }
 
@@ -86,8 +93,48 @@ private fun resolveOpenAiModel(properties: Properties): String =
         ?: properties.findFirstNonBlank("openai.model")
         ?: DEFAULT_OPENAI_MODEL
 
+private fun resolvePipelineEnabled(properties: Properties): Boolean =
+    System.getenv("AGENT_PIPELINE_ENABLED")
+        ?.toBooleanStrictOrNull()
+        ?: properties.findFirstBoolean("agent.pipeline.enabled")
+        ?: true
+
+private fun resolvePipelineMaxIterations(properties: Properties): Int =
+    System.getenv("AGENT_PIPELINE_MAX_ITERATIONS")
+        ?.toIntOrNull()
+        ?.takeIf { it > 0 }
+        ?: properties.findFirstPositiveInt("agent.pipeline.maxIterations")
+        ?: 12
+
+private fun resolveDefaultTimeZone(properties: Properties): ZoneId =
+    sequenceOf(
+        System.getenv("AGENT_TIME_DEFAULT_ZONE"),
+        properties.findFirstNonBlank("agent.time.defaultZone"),
+    )
+        .filterNotNull()
+        .map(String::trim)
+        .firstNotNullOfOrNull(::parseZoneId)
+        ?: ZoneId.systemDefault()
+
+private fun parseZoneId(raw: String): ZoneId? =
+    runCatching { ZoneId.of(raw) }.getOrNull()
+
 private fun Properties.findFirstNonBlank(vararg keys: String): String? =
     keys.asSequence()
         .mapNotNull(::getProperty)
         .map(String::trim)
         .firstOrNull(String::isNotBlank)
+
+private fun Properties.findFirstBoolean(vararg keys: String): Boolean? =
+    keys.asSequence()
+        .mapNotNull(::getProperty)
+        .map(String::trim)
+        .mapNotNull(String::toBooleanStrictOrNull)
+        .firstOrNull()
+
+private fun Properties.findFirstPositiveInt(vararg keys: String): Int? =
+    keys.asSequence()
+        .mapNotNull(::getProperty)
+        .map(String::trim)
+        .mapNotNull(String::toIntOrNull)
+        .firstOrNull { it > 0 }
