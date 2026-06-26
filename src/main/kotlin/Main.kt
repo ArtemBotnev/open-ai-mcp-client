@@ -12,19 +12,42 @@ fun main() {
     runBlocking {
         val projectDir = Path.of(System.getProperty("user.dir")).toAbsolutePath()
         val config = loadAppConfig(projectDir)
-        val endpointCandidates = buildEndpointCandidates(config.remoteBaseUrl)
-        var connectedClient: io.modelcontextprotocol.kotlin.sdk.client.Client? = null
+        val connectedServers = mutableListOf<ConnectedServer>()
         val httpClient = HttpClient(CIO) {
             install(SSE)
         }
 
         try {
-            println("⏳ Подключение к удаленному MCP серверу...")
-            val connection = connectRemoteClient(httpClient, endpointCandidates)
-            connectedClient = connection.client
+            println("⏳ Подключение к MCP серверам...")
+            config.mcpServers.forEach { serverConfig ->
+                val endpointCandidates = buildEndpointCandidates(serverConfig.baseUrl)
+                runCatching {
+                    connectRemoteClient(httpClient, endpointCandidates)
+                }.onSuccess { connection ->
+                    connectedServers += ConnectedServer(
+                        config = serverConfig,
+                        client = connection.client,
+                        transportLabel = connection.transportLabel,
+                    )
+                    println("✅ MCP сервер '${serverConfig.id}' подключен (${connection.transportLabel})")
+                }.onFailure { error ->
+                    if (serverConfig.required) {
+                        error(
+                            "Не удалось подключить обязательный MCP сервер '${serverConfig.id}': " +
+                                "${userSafeErrorMessage(error)}",
+                        )
+                    }
 
-            println("✅ Успешно подключено к MCP серверу!")
-            println("🔗 Транспорт: ${connection.transportLabel}")
+                    println("⚠️ MCP сервер '${serverConfig.id}' пропущен: ${userSafeErrorMessage(error)}")
+                }
+            }
+
+            check(connectedServers.isNotEmpty()) {
+                "Не удалось подключиться ни к одному MCP серверу."
+            }
+
+            val mcpGateway = MultiServerMcpGateway(connectedServers)
+
             println("🧠 OpenAI model: ${config.openAiModel}")
             println("🧭 Pipeline mode: ${if (config.pipelineEnabled) "sequential" else "legacy"}")
             println("🕒 Default time zone: ${config.defaultTimeZone.id}")
@@ -37,9 +60,9 @@ fun main() {
             )
 
             ConsoleChatAgent(
-                mcpClient = connection.client,
+                mcpGateway = mcpGateway,
                 openAiClient = openAiClient,
-                serverInstructions = connection.client.serverInstructions,
+                serverInstructions = mcpGateway.combinedServerInstructions(),
                 pipelineEnabled = config.pipelineEnabled,
                 maxToolIterations = config.pipelineMaxIterations,
                 defaultTimeZone = config.defaultTimeZone,
@@ -47,7 +70,9 @@ fun main() {
         } catch (e: Exception) {
             println("❌ Ошибка при выполнении: ${userSafeErrorMessage(e)}")
         } finally {
-            runCatching { connectedClient?.close() }
+            connectedServers.forEach { connection ->
+                runCatching { connection.client.close() }
+            }
             httpClient.close()
             println("\n🔌 Соединение закрыто.")
         }
@@ -61,7 +86,7 @@ private fun configureLogging() {
     System.setProperty("org.slf4j.simpleLogger.showShortLogName", "false")
 }
 
-private fun userSafeErrorMessage(error: Throwable): String =
+internal fun userSafeErrorMessage(error: Throwable): String =
     error.message
         ?.takeIf { it.isNotBlank() }
         ?.replace(Regex("""https?://\S+"""), "[hidden]")

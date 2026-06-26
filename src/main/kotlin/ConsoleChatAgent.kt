@@ -1,12 +1,7 @@
 package org.example
 
-import io.modelcontextprotocol.kotlin.sdk.client.Client
-import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequest
-import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequestParams
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
-import io.modelcontextprotocol.kotlin.sdk.types.ListToolsRequest
 import io.modelcontextprotocol.kotlin.sdk.types.McpJson
-import io.modelcontextprotocol.kotlin.sdk.types.PaginatedRequestParams
 import io.modelcontextprotocol.kotlin.sdk.types.Tool
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import kotlinx.serialization.encodeToString
@@ -18,8 +13,13 @@ import kotlinx.serialization.json.buildJsonObject
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 
+private data class PendingChoice(
+    val prompt: String,
+    val optionsByNumber: Map<String, String>,
+)
+
 class ConsoleChatAgent(
-    private val mcpClient: Client,
+    private val mcpGateway: MultiServerMcpGateway,
     private val openAiClient: OpenAiChatClient,
     private val serverInstructions: String?,
     private val pipelineEnabled: Boolean,
@@ -27,13 +27,14 @@ class ConsoleChatAgent(
     private val defaultTimeZone: java.time.ZoneId,
 ) {
     private val conversation = mutableListOf<JsonObject>()
+    private var pendingChoice: PendingChoice? = null
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
     }
 
     suspend fun run() {
-        val tools = loadAllTools()
+        val tools = mcpGateway.loadTools()
         printToolCatalog(tools)
 
         conversation += systemMessage(buildSystemPrompt(tools))
@@ -53,30 +54,26 @@ class ConsoleChatAgent(
                 break
             }
 
-            conversation += userMessage(userInput)
-            val answer = resolveAssistantReply(tools)
+            val normalizedInput = normalizeUserInput(userInput)
+            conversation += userMessage(normalizedInput)
+            val answer = runCatching { resolveAssistantReply(tools) }
+                .onFailure { error ->
+                    println("\n❌ Ошибка в ходе диалога: ${userSafeErrorMessage(error)}")
+                }
+                .getOrNull()
+                ?: continue
 
             if (answer.isNotBlank()) {
+                pendingChoice = extractPendingChoice(answer)
                 println("\nАгент> $answer")
+            } else {
+                pendingChoice = null
             }
         }
     }
 
-    private suspend fun loadAllTools(): List<Tool> {
-        val tools = mutableListOf<Tool>()
-        var cursor: String? = null
-
-        do {
-            val response = mcpClient.listTools(ListToolsRequest(PaginatedRequestParams(cursor = cursor)))
-            tools += response.tools
-            cursor = response.nextCursor
-        } while (cursor != null)
-
-        return tools
-    }
-
     private fun printToolCatalog(tools: List<Tool>) {
-        println("\n🤖 Доступные инструменты от MCP сервера:")
+        println("\n🤖 Доступные инструменты от MCP серверов:")
         if (tools.isEmpty()) {
             println("- Сервер не вернул ни одного инструмента.")
             return
@@ -89,11 +86,13 @@ class ConsoleChatAgent(
 
     private fun buildSystemPrompt(tools: List<Tool>): String =
         buildString {
-            appendLine("Ты консольный ИИ-агент, подключенный к MCP серверу.")
+            appendLine("Ты консольный ИИ-агент, подключенный к нескольким MCP серверам.")
             appendLine("Отвечай по-русски, кратко и по делу.")
             appendLine("Если для ответа нужны данные с сервера, используй доступные инструменты.")
             appendLine("Не выдумывай результаты инструментов. Опирайся на их фактический вывод.")
             appendLine("Если инструмент вернул ошибку, честно сообщи об этом пользователю и предложи уточнить запрос.")
+            appendLine("Имя каждого инструмента содержит префикс сервера в начале имени, обычно в формате <serverId>__<toolName>.")
+            appendLine("Имена инструментов уже нормализованы для OpenAI API. Выбирай инструмент по этому префиксу и описанию.")
             appendLine("Если аргумент инструмента ожидает дату или время, ты сам обязан преобразовать естественное выражение пользователя в ISO 8601 с offset до вызова инструмента.")
             appendLine("Не передавай в tool arguments фразы вроде 'сегодня', 'завтра', 'в 16:30', 'московское время'. Передавай уже нормализованное значение.")
             appendLine("Для одиночного момента времени используй формат вроде 2026-06-25T15:30:00+03:00.")
@@ -156,24 +155,74 @@ class ConsoleChatAgent(
     private suspend fun executeToolCall(toolCall: OpenAiToolCall): String =
         runCatching {
             val arguments = parseToolArguments(toolCall.arguments)
-            val result = mcpClient.callTool(
-                CallToolRequest(
-                    CallToolRequestParams(
-                        name = toolCall.name,
-                        arguments = arguments,
-                    ),
-                ),
-            )
+            val result = mcpGateway.callTool(toolCall.name, arguments)
             McpJson.encodeToString(CallToolResult.serializer(), result)
-        }.getOrElse { _ ->
+        }.getOrElse { error ->
             McpJson.encodeToString(
                 CallToolResult.serializer(),
                 CallToolResult(
-                    content = listOf(TextContent("Ошибка вызова '${toolCall.name}'. Подробности скрыты.")),
+                    content = listOf(
+                        TextContent(
+                            "Ошибка вызова '${toolCall.name}': ${userSafeErrorMessage(error)}",
+                        ),
+                    ),
                     isError = true,
                 ),
             )
         }
+
+    private fun normalizeUserInput(userInput: String): String {
+        val choice = pendingChoice ?: return userInput
+        val normalized = userInput.trim()
+        val selectedCode = when {
+            normalized in choice.optionsByNumber -> choice.optionsByNumber.getValue(normalized)
+            else -> extractCodeFromInput(normalized)
+                ?.takeIf { code -> choice.optionsByNumber.values.any { it.equals(code, ignoreCase = true) } }
+        } ?: return userInput
+
+        pendingChoice = null
+        val selectedNumber = choice.optionsByNumber.entries
+            .firstOrNull { (_, code) -> code.equals(selectedCode, ignoreCase = true) }
+            ?.key
+            .orEmpty()
+
+        return buildString {
+            append("Выбираю вариант ")
+            append(selectedNumber.ifBlank { "с кодом" })
+            append(", код станции ")
+            append(selectedCode)
+            append(". ")
+            append(choice.prompt)
+        }.trim()
+    }
+
+    private fun extractPendingChoice(answer: String): PendingChoice? {
+        val optionRegex = Regex("""(?m)^\s*(\d+)\.\s+.*?\bкод(?:\s+\S+)?\s*:\s*([A-Za-z0-9_-]+)\s*$""")
+        val options = optionRegex.findAll(answer)
+            .associate { match ->
+                match.groupValues[1] to match.groupValues[2]
+            }
+
+        if (options.size < 2) {
+            return null
+        }
+
+        val prompt = answer.lineSequence()
+            .lastOrNull { line ->
+                val trimmed = line.trim()
+                trimmed.endsWith("?") || "код" in trimmed.lowercase()
+            }
+            ?.trim()
+            ?: "Какой код подходит для запроса?"
+
+        return PendingChoice(
+            prompt = prompt,
+            optionsByNumber = options,
+        )
+    }
+
+    private fun extractCodeFromInput(input: String): String? =
+        Regex("""([A-Za-z]\w+)""").find(input)?.value
 
     private fun parseToolArguments(rawArguments: String): JsonObject {
         if (rawArguments.isBlank()) {

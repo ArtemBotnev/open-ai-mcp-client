@@ -9,8 +9,14 @@ import java.util.Properties
 private const val DEFAULT_OPENAI_MODEL = "gpt-4o"
 private const val DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 
+data class McpServerConfig(
+    val id: String,
+    val baseUrl: String,
+    val required: Boolean,
+)
+
 data class AppConfig(
-    val remoteBaseUrl: String,
+    val mcpServers: List<McpServerConfig>,
     val openAiApiKey: String,
     val openAiBaseUrl: String,
     val openAiModel: String,
@@ -23,7 +29,7 @@ fun loadAppConfig(projectDir: Path): AppConfig {
     val properties = loadLocalProperties(resolveLocalPropertiesPath(projectDir))
 
     return AppConfig(
-        remoteBaseUrl = resolveRemoteBaseUrl(properties),
+        mcpServers = resolveMcpServers(properties),
         openAiApiKey = resolveOpenAiApiKey(properties),
         openAiBaseUrl = resolveOpenAiBaseUrl(properties),
         openAiModel = resolveOpenAiModel(properties),
@@ -63,14 +69,80 @@ private fun jarDirectory(): Path? =
             .parent
     }.getOrNull()
 
-private fun resolveRemoteBaseUrl(properties: Properties): String =
-    System.getenv("MCP_SERVER_BASE_URL")
+private fun resolveMcpServers(properties: Properties): List<McpServerConfig> =
+    resolveDeclaredMcpServers(properties)
+        .ifEmpty { resolveLegacyMcpServers(properties) }
+        .ifEmpty {
+            error(
+                "Не найден ни один MCP сервер. " +
+                    "Укажите mcp.servers и mcp.servers.<id>.baseUrl " +
+                    "или используйте legacy-ключи MCP_SERVER_BASE_URL, mcp.server.baseUrl, weather.mcp.server.baseUrl.",
+            )
+        }
+
+private fun resolveDeclaredMcpServers(properties: Properties): List<McpServerConfig> {
+    val rawIds = System.getenv("MCP_SERVERS")
         ?.takeIf { it.isNotBlank() }
-        ?: properties.findFirstNonBlank("mcp.server.baseUrl", "weather.mcp.server.baseUrl")
-        ?: error(
-            "Не найден URL удаленного MCP сервера. " +
-                "Укажите MCP_SERVER_BASE_URL, mcp.server.baseUrl или weather.mcp.server.baseUrl.",
+        ?: properties.findFirstNonBlank("mcp.servers")
+        ?: return emptyList()
+
+    val ids = rawIds.split(",")
+        .map(String::trim)
+        .filter(String::isNotBlank)
+        .distinct()
+
+    require(ids.isNotEmpty()) { "Свойство mcp.servers задано, но список серверов пуст." }
+
+    return ids.map { serverId ->
+        validateServerId(serverId)
+
+        val envKey = serverId.toEnvKey()
+        val baseUrl = System.getenv("MCP_SERVERS_${envKey}_BASE_URL")
+            ?.takeIf { it.isNotBlank() }
+            ?: properties.findFirstNonBlank("mcp.servers.$serverId.baseUrl")
+            ?: error(
+                "Не найден URL для MCP сервера '$serverId'. " +
+                    "Укажите MCP_SERVERS_${envKey}_BASE_URL или mcp.servers.$serverId.baseUrl.",
+            )
+
+        val required = System.getenv("MCP_SERVERS_${envKey}_REQUIRED")
+            ?.toBooleanStrictOrNull()
+            ?: properties.findFirstBoolean("mcp.servers.$serverId.required")
+            ?: true
+
+        McpServerConfig(
+            id = serverId,
+            baseUrl = baseUrl,
+            required = required,
         )
+    }
+}
+
+private fun resolveLegacyMcpServers(properties: Properties): List<McpServerConfig> =
+    sequenceOf(
+        System.getenv("MCP_SERVER_BASE_URL")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { McpServerConfig(id = "default", baseUrl = it, required = true) },
+        properties.findFirstNonBlank("mcp.server.baseUrl")
+            ?.let { McpServerConfig(id = "default", baseUrl = it, required = true) },
+        properties.findFirstNonBlank("weather.mcp.server.baseUrl")
+            ?.let { McpServerConfig(id = "weather", baseUrl = it, required = true) },
+    )
+        .filterNotNull()
+        .firstOrNull()
+        ?.let(::listOf)
+        .orEmpty()
+
+private fun validateServerId(serverId: String) {
+    require(serverId.matches(Regex("[A-Za-z0-9_-]+"))) {
+        "Некорректный id MCP сервера '$serverId'. Разрешены буквы, цифры, '-' и '_'."
+    }
+}
+
+private fun String.toEnvKey(): String =
+    uppercase()
+        .replace(Regex("[^A-Z0-9]+"), "_")
+        .trim('_')
 
 private fun resolveOpenAiApiKey(properties: Properties): String =
     System.getenv("OPENAI_API_KEY")

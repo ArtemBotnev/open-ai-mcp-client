@@ -61,7 +61,7 @@ class OpenAiChatClient(
         }.let { response ->
             val body = response.bodyAsText()
             if (!response.status.isSuccess()) {
-                error("OpenAI API вернул статус ${response.status.value}. Подробности ответа скрыты.")
+                error(extractOpenAiErrorMessage(response.status.value, body))
             }
             body
         }
@@ -163,4 +163,30 @@ class OpenAiChatClient(
                 )
             }
             .orEmpty()
+
+    private fun extractOpenAiErrorMessage(
+        statusCode: Int,
+        responseBody: String,
+    ): String {
+        val apiMessage = runCatching {
+            json.parseToJsonElement(responseBody)
+                .jsonObject["error"]
+                ?.jsonObject
+                ?.get("message")
+                ?.jsonPrimitive
+                ?.contentOrNull
+        }.getOrNull()
+
+        val safeDetails = apiMessage
+            ?.replace(Regex("""\s+"""), " ")
+            ?.trim()
+            ?.takeIf(String::isNotBlank)
+            ?: responseBody
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+                .take(240)
+                .ifBlank { "подробности скрыты" }
+
+        return "OpenAI API вернул статус $statusCode: $safeDetails"
+    }
 }
